@@ -1,3 +1,5 @@
+> **Archived:** Active development has moved to the unified Rust and GPUI workspace in [`labtether/labtether`](https://github.com/labtether/labtether) (`rust/apps/labtether-cli` and `rust/crates/cli`). Existing v2.x releases and packages remain available here read-only.
+
 <div align="center">
 
 <img src=".github/logo.svg" alt="LabTether" width="120" />
