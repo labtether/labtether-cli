@@ -10,8 +10,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if ! command -v gosec >/dev/null 2>&1; then
   echo "gosec not found in PATH." >&2
-  echo "install the version pinned in .github/workflows/ci.yml:" >&2
-  echo "  go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0" >&2
+  echo "install the version baked into the CI toolchain image:" >&2
+  echo "  go install github.com/securego/gosec/v2/cmd/gosec@v2.30.1-0.20261026094559-359a2c3f87db" >&2
   exit 1
 fi
 
