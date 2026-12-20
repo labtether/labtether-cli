@@ -35,22 +35,8 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - { goos: linux, goarch: amd64, ext: "", archive: tar.gz }
-          - { goos: linux, goarch: arm64, ext: "", archive: tar.gz }
-          - { goos: darwin, goarch: amd64, ext: "", archive: tar.gz }
-          - { goos: darwin, goarch: arm64, ext: "", archive: tar.gz }
-          - { goos: windows, goarch: amd64, ext: ".exe", archive: zip }
-          - { goos: windows, goarch: arm64, ext: ".exe", archive: zip }
     env:
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
       VERSION: ${{ github.ref_name }}
-      BINARY: labtether-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
-      ARCHIVE: labtether-cli-${{ matrix.goos }}-${{ matrix.goarch }}-${{ github.ref_name }}.${{ matrix.archive }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,41 +44,62 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.3"
+          go-version-file: go.mod
+          cache: true
 
-      - name: Build CLI binary
+      - name: Build and package all 6 CLI targets
+        id: build
         run: |
+          set -euo pipefail
           mkdir -p out
-          CGO_ENABLED=0 go build -trimpath \
-            -ldflags="-s -w -X github.com/labtether/labtether-cli/cmd.version=${VERSION}" \
-            -o "out/${BINARY}" \
-            .
+          subjects=()
+          for spec in \
+            "linux:amd64::tar.gz" \
+            "linux:arm64::tar.gz" \
+            "darwin:amd64::tar.gz" \
+            "darwin:arm64::tar.gz" \
+            "windows:amd64:.exe:zip" \
+            "windows:arm64:.exe:zip"
+          do
+            IFS=: read -r goos goarch ext archive_ext <<< "${spec}"
+            binary="labtether-cli-${goos}-${goarch}${ext}"
+            archive="labtether-cli-${goos}-${goarch}-${VERSION}.${archive_ext}"
+            echo "Building ${goos}/${goarch}"
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+              -ldflags="-s -w -X github.com/labtether/labtether-cli/cmd.version=${VERSION}" \
+              -o "out/${binary}" \
+              .
+            cp LICENSE README.md out/
+            (
+              cd out
+              if [[ "${archive_ext}" == "zip" ]]; then
+                zip -q -X "${archive}" "${binary}" LICENSE README.md
+              else
+                tar -czf "${archive}" "${binary}" LICENSE README.md
+              fi
+              rm LICENSE README.md
+            )
+            subjects+=("out/${binary}" "out/${archive}")
+          done
+          {
+            echo "subjects<<EOF"
+            printf '%s\n' "${subjects[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
 
-      - name: Package binary with license and readme
-        run: |
-          cp LICENSE README.md out/
-          cd out
-          if [[ "${ARCHIVE}" == *.zip ]]; then
-            zip -q -X "${ARCHIVE}" "${BINARY}" LICENSE README.md
-          else
-            tar -czf "${ARCHIVE}" "${BINARY}" LICENSE README.md
-          fi
-          rm LICENSE README.md
-
-      - name: Attest binary and archive provenance
+      - name: Attest binaries and archives provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: |
-            out/${{ env.BINARY }}
-            out/${{ env.ARCHIVE }}
+          subject-path: ${{ steps.build.outputs.subjects }}
 
       - name: Keep assets for the publish job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cli-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: cli-all
           path: out/
           if-no-files-found: error
-          retention-days: 7
+          compression-level: 0
+          retention-days: 1
 
   publish:
     needs: build
@@ -115,9 +122,8 @@ jobs:
       - name: Collect every platform build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: cli-*
+          name: cli-all
           path: dist
-          merge-multiple: true
 
       - name: Check assets and write SHA256SUMS
         working-directory: dist

@@ -1,3 +1,4 @@
+# Known prose files (including rust/*.md and rust/**/*.md) are skipped before matching globs.
 # contract_id	path_glob	reason
 installed-cli-package	main.go	CLI entrypoint changes require an installed archive and version smoke
 installed-cli-package	cmd/root.go	Version, credential, permission, and root-command changes require an installed archive smoke

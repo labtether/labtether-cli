@@ -25,6 +25,7 @@ pub use envelope::decode as decode_envelope;
 pub use error::ClientError;
 pub use proxy::ProxyEnv;
 pub use request::Method;
+pub use transport::CONNECT_TIMEOUT;
 
 /// The largest Hub answer the CLI reads.
 pub const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -118,6 +119,8 @@ pub struct Client {
     pub(crate) proxy: ProxyEnv,
     /// The deadline for one request, redirects included; tests shorten it.
     pub timeout: Duration,
+    /// The deadline for connect, proxy setup and TLS handshake; tests shorten it.
+    pub connect_timeout: Duration,
 }
 
 impl Client {
@@ -135,6 +138,7 @@ impl Client {
             roots: tls::root_certs(ca_file)?,
             proxy,
             timeout: DEFAULT_TIMEOUT,
+            connect_timeout: CONNECT_TIMEOUT,
         })
     }
 

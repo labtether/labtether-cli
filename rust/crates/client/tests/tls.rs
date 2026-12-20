@@ -152,24 +152,36 @@ fn plain_http_answer_to_tls_fails() {
 // handshake 10 s.
 #[test]
 fn a_silent_tls_port_gives_up_after_the_handshake_limit() {
+    assert_eq!(
+        labtether_cli_client::CONNECT_TIMEOUT,
+        std::time::Duration::from_secs(10)
+    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
         let held = listener.accept();
-        std::thread::sleep(std::time::Duration::from_secs(40));
+        let _ = done_rx.recv();
         drop(held);
     });
     let base = format!("https://127.0.0.1:{port}");
-    let client = Client::new(&base, Secret::new("k"), None, ProxyEnv::default()).unwrap();
+    let mut client = Client::new(&base, Secret::new("k"), None, ProxyEnv::default()).unwrap();
+    assert_eq!(
+        client.connect_timeout,
+        labtether_cli_client::CONNECT_TIMEOUT
+    );
+    client.connect_timeout = std::time::Duration::from_millis(300);
     let started = std::time::Instant::now();
     let err = client.get("/x").unwrap_err();
     let took = started.elapsed();
+    drop(done_tx);
     assert!(
-        took >= std::time::Duration::from_secs(9) && took < std::time::Duration::from_secs(20),
+        took < std::time::Duration::from_millis(1500),
         "took {took:?}"
     );
     assert_eq!(
         err.to_string(),
         format!("request failed: Get \"{base}/x\": timed out")
     );
+    holder.join().unwrap();
 }

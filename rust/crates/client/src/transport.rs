@@ -18,12 +18,13 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// the Hub's origin), returns 4xx and 5xx answers as answers, trusts
 /// `roots`, uses the proxy Go would use for `url`, and gives up after
 /// `timeout`. Connecting, proxy setup and the TLS handshake together get
-/// at most `CONNECT_TIMEOUT`.
+/// at most `connect_timeout`.
 pub fn agent(
     roots: &RootCerts,
     proxies: &ProxyEnv,
     url: &Url,
     timeout: Duration,
+    connect_timeout: Duration,
 ) -> Result<Agent, String> {
     let host = url.host_str().unwrap_or_default();
     let port = url.port_or_known_default().unwrap_or(443);
@@ -37,7 +38,7 @@ pub fn agent(
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(timeout))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(connect_timeout))
         .proxy(proxy)
         .tls_config(TlsConfig::builder().root_certs(roots.clone()).build())
         .build();

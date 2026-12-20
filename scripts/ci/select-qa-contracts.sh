@@ -59,14 +59,37 @@ if [[ "${mode}" == "auto" ]]; then
 fi
 
 # Only known prose can skip source checks; unknown paths and full runs keep them.
+# Rust-only and Rust release-build files skip Go build-and-test.
+is_prose_file() {
+  case "$1" in
+    README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|LICENSE|docs/*.md|notes/*.md|rust/*.md|rust/**/*.md) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_non_go_file() {
+  is_prose_file "$1" && return 0
+  case "$1" in
+    rust/*|.github/workflows/rust-cli-build.yml|scripts/release/build-rust-cli.sh) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 checks_required=true
+go_checks_required=true
 if [[ "${mode}" == "auto" ]]; then
   checks_required=false
+  go_checks_required=false
   while IFS= read -r changed_file; do
-    case "${changed_file}" in
-      README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|LICENSE|docs/*.md|notes/*.md) ;;
-      *) checks_required=true; break ;;
-    esac
+    if ! is_prose_file "${changed_file}"; then
+      checks_required=true
+    fi
+    if ! is_non_go_file "${changed_file}"; then
+      go_checks_required=true
+    fi
+    if [[ "${checks_required}" == "true" && "${go_checks_required}" == "true" ]]; then
+      break
+    fi
   done < "${files_tmp}"
 fi
 
@@ -84,6 +107,7 @@ while IFS=$'\t' read -r contract_id path_glob reason extra; do
 
   while IFS= read -r changed_file; do
     [[ -z "${changed_file}" ]] && continue
+    is_prose_file "${changed_file}" && continue
     # shellcheck disable=SC2053 # The manifest value is intentionally a glob.
     if [[ "${changed_file}" == ${path_glob} ]]; then
       printf '%s\t%s\t%s\n' "${contract_id}" "${reason}" "${changed_file}" >> "${selected_tmp}"
@@ -106,6 +130,7 @@ fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "checks_required=${checks_required}"
+    echo "go_checks_required=${go_checks_required}"
     echo "contracts=${contracts}"
     echo "mode=${mode}"
   } >> "${GITHUB_OUTPUT}"
