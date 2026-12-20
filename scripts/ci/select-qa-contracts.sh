@@ -123,6 +123,19 @@ done < "${manifest}"
 deduped="$(awk -F '\t' '!seen[$1]++' "${selected_tmp}")"
 contracts="$(printf '%s\n' "${deduped}" | awk -F '\t' 'NF { values = values separator $1; separator = "," } END { print values }')"
 
+cross_build_required=false
+rust_cli_required=false
+installed_cli_package_required=false
+case ",${contracts}," in
+  *,cross-platform-build,*) cross_build_required=true ;;
+esac
+case ",${contracts}," in
+  *,rust-cli,*) rust_cli_required=true ;;
+esac
+case ",${contracts}," in
+  *,installed-cli-package,*) installed_cli_package_required=true ;;
+esac
+
 if [[ -n "${deduped}" ]]; then
   while IFS=$'\t' read -r contract_id reason trigger; do
     echo "QA contract ${contract_id}: ${reason} (trigger: ${trigger})"
@@ -135,6 +148,9 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "checks_required=${checks_required}"
     echo "go_checks_required=${go_checks_required}"
+    echo "cross_build_required=${cross_build_required}"
+    echo "rust_cli_required=${rust_cli_required}"
+    echo "installed_cli_package_required=${installed_cli_package_required}"
     echo "contracts=${contracts}"
     echo "mode=${mode}"
   } >> "${GITHUB_OUTPUT}"

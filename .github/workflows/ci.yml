@@ -19,72 +19,52 @@ permissions:
   contents: read
 
 jobs:
-  line-limit:
-    name: Handwritten code / 500-line limit
+  # Combines line-limit, qa-contracts, build-and-test, installed-cli-package,
+  # tls-permission-behavior, and cross-platform-build in one prebuilt container
+  # job to avoid paying runner startup and Go setup six times.
+  ci-go:
+    name: Go CI
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Read pinned cloc SHA-256
-        id: cloc-meta
-        run: |
-          set -euo pipefail
-          sha="$(python3 -c 'import sys; sys.path.insert(0, "scripts/ci"); import importlib.util; s=importlib.util.spec_from_file_location("c", "scripts/ci/check-line-limit.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.CLOC_SHA256)')"
-          test -n "${sha}"
-          echo "sha256=${sha}" >> "${GITHUB_OUTPUT}"
-      - name: Cache cloc 2.10
-        id: cloc-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/cloc-2.10
-          key: cloc-2.10-${{ steps.cloc-meta.outputs.sha256 }}
-      - name: Download checksum-verified cloc 2.10
-        if: steps.cloc-cache.outputs.cache-hit != 'true'
-        env:
-          LABTETHER_CLOC: ${{ runner.temp }}/cloc-2.10
-        run: |
-          python3 - <<'PY'
-          import hashlib
-          import importlib.util
-          import os
-          from pathlib import Path
-          import urllib.request
-
-          spec = importlib.util.spec_from_file_location("check_line_limit", "scripts/ci/check-line-limit.py")
-          checker = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(checker)
-          target = Path(os.environ["LABTETHER_CLOC"])
-          target.parent.mkdir(parents=True, exist_ok=True)
-          with urllib.request.urlopen(checker.CLOC_URL, timeout=30) as response:
-              payload = response.read()
-          if hashlib.sha256(payload).hexdigest() != checker.CLOC_SHA256:
-              raise SystemExit("cloc checksum mismatch; expected the pinned 2.10 source")
-          target.write_bytes(payload)
-          PY
-      - name: Check line-limit gate behavior
-        run: python3 -m unittest scripts/ci/test_line_limit.py
-      - name: Enforce full-repository line limit
-        env:
-          LABTETHER_CLOC: ${{ runner.temp }}/cloc-2.10
-        run: python3 scripts/ci/check-line-limit.py --cloc "${LABTETHER_CLOC}"
-      - name: Block personal details
-        run: python3 scripts/ci/check-private-info.py
-
-  qa-contracts:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/labtether/ci-toolchain@sha256:f8951ec8d989612e7ee417402b0ea21c1c2f9e511182fb71d8ee843b1f5e4339
+    env:
+      GOPATH: /go
+      GOMODCACHE: /go/pkg/mod
+      GOCACHE: /go/cache
+      GOTOOLCHAIN: local
+      LABTETHER_CLOC: /usr/local/bin/cloc
     outputs:
       checks_required: ${{ steps.select.outputs.checks_required }}
       go_checks_required: ${{ steps.select.outputs.go_checks_required }}
+      cross_build_required: ${{ steps.select.outputs.cross_build_required }}
+      rust_cli_required: ${{ steps.select.outputs.rust_cli_required }}
+      installed_cli_package_required: ${{ steps.select.outputs.installed_cli_package_required }}
       contracts: ${{ steps.select.outputs.contracts }}
       mode: ${{ steps.select.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
+      - name: Ensure base commit is available
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${BASE_SHA:-}" && ! "${BASE_SHA}" =~ ^0+$ ]]; then
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              if ! git fetch --no-tags --depth=1 origin "${BASE_SHA}"; then
+                echo "::warning::Could not fetch base commit ${BASE_SHA}; selector will run full checks."
+              fi
+            fi
+          fi
+      - name: Check line-limit gate behavior
+        run: python3 -m unittest scripts/ci/test_line_limit.py
+      - name: Enforce full-repository line limit
+        run: python3 scripts/ci/check-line-limit.py --cloc "${LABTETHER_CLOC}"
+      - name: Block personal details
+        run: python3 scripts/ci/check-private-info.py
       - name: Test QA contract selector
         run: ./scripts/ci/test-select-qa-contracts.sh
       - name: Select risk-based QA contracts
@@ -102,144 +82,178 @@ jobs:
             args+=(--base "${BASE_SHA}")
           fi
           ./scripts/ci/select-qa-contracts.sh "${args[@]}"
-
-  build-and-test:
-    needs: [line-limit, qa-contracts]
-    if: >-
-      !cancelled() && (needs.line-limit.result != 'success' ||
-      needs.qa-contracts.result != 'success' || needs.qa-contracts.outputs.go_checks_required != 'false')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Require source-size and selection gates
-        shell: bash
+      - name: Restore Go caches
+        id: go-cache
+        if: steps.select.outputs.go_checks_required == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /go/pkg/mod
+            /go/cache
+          key: go-cache-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-cache-${{ runner.os }}-${{ runner.arch }}-go1.27.5-
+      - name: Run Go checks, gosec, and package/cross builds in parallel
+        if: steps.select.outputs.go_checks_required == 'true'
         env:
-          LINE_LIMIT_RESULT: ${{ needs.line-limit.result }}
-          SELECTION_RESULT: ${{ needs.qa-contracts.result }}
-        run: |
-          test "${LINE_LIMIT_RESULT}" = success
-          test "${SELECTION_RESULT}" = success
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: setup-go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Check formatting
-        run: |
-          if [ "$(gofmt -l . | wc -l)" -gt 0 ]; then
-            echo "The following files are not gofmt'd:"
-            gofmt -l .
-            exit 1
-          fi
-      - run: go vet ./...
-      - run: go test ./...
-      - run: go build ./...
-      # The CLI's largest package (cmd) lists about 3,100 characters of file
-      # paths at this checkout path, far under the 16,383 at which gosec
-      # v2.30.0 splits a package and cannot type-check it, so the tagged release
-      # is pinned rather than the commit the Hub uses.
-      - name: Cache gosec v2.30.0
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/gosec-bin
-          key: gosec-v2.30.0-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}
-      - name: Go security scan
-        env:
-          GOTOOLCHAIN: local
-          GOBIN: ${{ runner.temp }}/gosec-bin
-        run: |
-          if [[ ! -x "${GOBIN}/gosec" ]]; then
-            go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
-          fi
-          export PATH="${GOBIN}:${PATH}"
-          bash ./scripts/ci/test-gosec-gate.sh
-          bash ./scripts/check-gosec.sh
-
-  installed-cli-package:
-    needs: qa-contracts
-    if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',installed-cli-package,')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Build, archive, install, and execute the native CLI
-        run: ./scripts/ci/installed-package-smoke.sh
-
-  cross-platform-build:
-    needs: qa-contracts
-    if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',cross-platform-build,')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Cross-build all 6 targets
-        env:
-          CGO_ENABLED: "0"
+          CROSS_BUILD_REQUIRED: ${{ steps.select.outputs.cross_build_required }}
+          INSTALLED_CLI_PACKAGE_REQUIRED: ${{ steps.select.outputs.installed_cli_package_required }}
         run: |
           set -euo pipefail
+          log_dir="$(mktemp -d)"
+          trap 'rm -rf -- "${log_dir}"' EXIT
+
           pids=()
-          for target in \
-            linux/amd64 \
-            linux/arm64 \
-            darwin/amd64 \
-            darwin/arm64 \
-            windows/amd64 \
-            windows/arm64
-          do
-            (
-              goos="${target%/*}"
-              goarch="${target#*/}"
-              echo "Building ${goos}/${goarch}"
-              GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
-                -o "${RUNNER_TEMP}/labtether-cli-${goos}-${goarch}" .
-            ) &
-            pids+=($!)
-          done
+          names=()
+          logs=()
+
+          # Lane A: formatting, vet, race tests (covers tls-permission-behavior), build.
+          lane_a() {
+            set -euo pipefail
+            unformatted="$(gofmt -l .)"
+            if [[ -n "${unformatted}" ]]; then
+              echo "The following files are not gofmt'd:"
+              echo "${unformatted}"
+              exit 1
+            fi
+            go vet ./...
+            go test -race ./...
+            go build ./...
+          }
+
+          # Lane B: gosec gate test and scan using the image's prebuilt gosec
+          # (v2.30.1-0.20261026094559-359a2c3f87db).
+          lane_b() {
+            set -euo pipefail
+            bash ./scripts/ci/test-gosec-gate.sh
+            bash ./scripts/check-gosec.sh
+          }
+
+          # Lane C: installed-cli-package smoke (host target) and cross-platform-build
+          # for the remaining 5 targets in parallel.
+          lane_c() {
+            set -euo pipefail
+            export CGO_ENABLED=0
+            local build_dir="${log_dir}/lane-c-builds"
+            mkdir -p "${build_dir}"
+            local host_target
+            host_target="$(go env GOOS)/$(go env GOARCH)"
+            local c_pids=()
+            local c_names=()
+            local c_logs=()
+
+            ./scripts/ci/installed-package-smoke.sh >"${build_dir}/smoke.log" 2>&1 &
+            c_pids+=("$!")
+            c_names+=("installed-cli-package (${host_target})")
+            c_logs+=("${build_dir}/smoke.log")
+
+            if [[ "${CROSS_BUILD_REQUIRED}" == "true" ]]; then
+              for target in \
+                linux/amd64 \
+                linux/arm64 \
+                darwin/amd64 \
+                darwin/arm64 \
+                windows/amd64 \
+                windows/arm64
+              do
+                if [[ "${target}" == "${host_target}" ]]; then
+                  continue
+                fi
+                local goos="${target%/*}"
+                local goarch="${target#*/}"
+                local tlog="${build_dir}/${goos}-${goarch}.log"
+                (
+                  echo "Building ${target}"
+                  GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                    -o "${RUNNER_TEMP}/labtether-cli-${goos}-${goarch}" .
+                ) >"${tlog}" 2>&1 &
+                c_pids+=("$!")
+                c_names+=("cross-platform-build (${target})")
+                c_logs+=("${tlog}")
+              done
+            fi
+
+            local c_failed=0
+            for idx in "${!c_pids[@]}"; do
+              local c_rc=0
+              wait "${c_pids[$idx]}" || c_rc=$?
+              if [[ "${c_rc}" -ne 0 ]]; then
+                c_failed=1
+              fi
+              echo "--- ${c_names[$idx]} (exit ${c_rc}) ---"
+              cat "${c_logs[$idx]}"
+            done
+            exit "${c_failed}"
+          }
+
+          lane_a >"${log_dir}/lane-a.log" 2>&1 &
+          pids+=("$!")
+          names+=("Lane A: gofmt, vet, test -race, build")
+          logs+=("${log_dir}/lane-a.log")
+
+          lane_b >"${log_dir}/lane-b.log" 2>&1 &
+          pids+=("$!")
+          names+=("Lane B: gosec gate test and scan")
+          logs+=("${log_dir}/lane-b.log")
+
+          if [[ "${INSTALLED_CLI_PACKAGE_REQUIRED}" == "true" || "${CROSS_BUILD_REQUIRED}" == "true" ]]; then
+            lane_c >"${log_dir}/lane-c.log" 2>&1 &
+            pids+=("$!")
+            names+=("Lane C: installed-cli-package and cross-platform-build")
+            logs+=("${log_dir}/lane-c.log")
+          fi
+
           failed=0
-          for pid in "${pids[@]}"; do
-            if ! wait "${pid}"; then
+          for idx in "${!pids[@]}"; do
+            lane_rc=0
+            wait "${pids[$idx]}" || lane_rc=$?
+            if [[ "${lane_rc}" -eq 0 ]]; then
+              echo "::group::${names[$idx]} (passed)"
+              cat "${logs[$idx]}"
+              echo "::endgroup::"
+            else
               failed=1
+              echo "::error::${names[$idx]} failed (exit ${lane_rc})"
+              echo "=== FAILED: ${names[$idx]} (exit ${lane_rc}) ==="
+              cat "${logs[$idx]}"
             fi
           done
           exit "${failed}"
-
-  tls-permission-behavior:
-    needs: qa-contracts
-    if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',tls-permission-behavior,')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Save Go caches only from main or manual runs so pull requests do not churn them.
+      - name: Save Go caches
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.select.outputs.go_checks_required == 'true' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Run focused credential, permission, and TLS tests with race detection
-        run: go test -race ./cmd ./internal/client
+          path: |
+            /go/pkg/mod
+            /go/cache
+          key: go-cache-${{ runner.os }}-${{ runner.arch }}-go1.27.5-${{ hashFiles('go.sum') }}
+      - name: Write contract summary
+        if: always() && steps.select.outcome == 'success'
+        env:
+          GO_CHECKS: ${{ steps.select.outputs.go_checks_required }}
+          CROSS_BUILD: ${{ steps.select.outputs.cross_build_required }}
+          INSTALLED_PKG: ${{ steps.select.outputs.installed_cli_package_required }}
+          RUST_CLI: ${{ steps.select.outputs.rust_cli_required }}
+          MODE: ${{ steps.select.outputs.mode }}
+        run: |
+          {
+            echo "### Go CI contract coverage (mode: ${MODE})"
+            echo ""
+            echo "| Contract | Selected | Where |"
+            echo "| --- | --- | --- |"
+            echo "| tls-permission-behavior | ${GO_CHECKS} | Lane A (\`go test -race ./...\`) |"
+            echo "| installed-cli-package | $([[ "${INSTALLED_PKG}" == "true" || "${CROSS_BUILD}" == "true" ]] && echo true || echo false) | Lane C (host smoke build) |"
+            echo "| cross-platform-build | ${CROSS_BUILD} | Lane C (5 non-host targets + host smoke) |"
+            echo "| rust-cli | ${RUST_CLI} | \`rust-cli\` job |"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
   # The Rust CLI (rust/) has its own checks. The rust-cli contract selects
   # them when rust/ or the route table it shares with the Go tests changes.
   rust-cli:
     name: Rust CLI
-    needs: qa-contracts
-    if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',rust-cli,')
+    needs: ci-go
+    if: needs.ci-go.outputs.rust_cli_required == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     defaults:
@@ -376,7 +390,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [line-limit, qa-contracts, build-and-test, installed-cli-package, cross-platform-build, tls-permission-behavior, rust-cli]
+    needs: [ci-go, rust-cli]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -391,36 +405,48 @@ jobs:
 
           needs = json.loads(os.environ["NEEDS_JSON"])
           errors = []
-          for job in ("line-limit", "qa-contracts"):
-              if needs.get(job, {}).get("result") != "success":
-                  errors.append(f"{job} must succeed")
+          ci_go = needs.get("ci-go", {})
+          if ci_go.get("result") != "success":
+              errors.append(f"ci-go: {ci_go.get('result')!r}, expected 'success'")
+          else:
+              outputs = ci_go.get("outputs", {})
+              checks = outputs.get("checks_required")
+              go_checks = outputs.get("go_checks_required")
+              cross_build = outputs.get("cross_build_required")
+              rust_required = outputs.get("rust_cli_required")
+              installed_pkg = outputs.get("installed_cli_package_required")
+              mode = outputs.get("mode")
+              # GitHub drops empty job outputs, so no selected contracts arrives
+              # as a missing key.
+              contracts = outputs.get("contracts", "")
+              contract_jobs = {
+                  "installed-cli-package",
+                  "cross-platform-build",
+                  "tls-permission-behavior",
+                  "rust-cli",
+              }
+              bool_outputs = (checks, go_checks, cross_build, rust_required, installed_pkg)
+              if any(v not in ("true", "false") for v in bool_outputs) or mode not in ("auto", "full"):
+                  errors.append("QA selector returned invalid boolean or mode outputs")
+              selected = set(contracts.split(",")) if isinstance(contracts, str) and contracts else set()
+              if not isinstance(contracts, str) or not selected <= contract_jobs:
+                  errors.append("QA selector returned missing or unknown contracts")
+              if checks == "false" and (go_checks == "true" or selected):
+                  errors.append("QA selector cannot skip checks with Go checks or selected contracts")
+              if cross_build != ("true" if "cross-platform-build" in selected else "false"):
+                  errors.append("cross_build_required does not match selected contracts")
+              if rust_required != ("true" if "rust-cli" in selected else "false"):
+                  errors.append("rust_cli_required does not match selected contracts")
+              if installed_pkg != ("true" if "installed-cli-package" in selected else "false"):
+                  errors.append("installed_cli_package_required does not match selected contracts")
+              if mode == "full" and (checks != "true" or go_checks != "true" or selected != contract_jobs):
+                  errors.append("Full QA must select every contract")
 
-          outputs = needs.get("qa-contracts", {}).get("outputs", {})
-          checks = outputs.get("checks_required")
-          go_checks = outputs.get("go_checks_required")
-          mode = outputs.get("mode")
-          # GitHub drops empty job outputs, so no selected contracts arrives
-          # as a missing key. checks_required, go_checks_required and mode prove
-          # the selector ran.
-          contracts = outputs.get("contracts", "")
-          contract_jobs = {"installed-cli-package", "cross-platform-build", "tls-permission-behavior", "rust-cli"}
-          if checks not in ("true", "false") or go_checks not in ("true", "false") or mode not in ("auto", "full"):
-              errors.append("QA selector returned invalid checks_required, go_checks_required or mode")
-          selected = set(contracts.split(",")) if isinstance(contracts, str) and contracts else set()
-          if not isinstance(contracts, str) or not selected <= contract_jobs:
-              errors.append("QA selector returned missing or unknown contracts")
-          if checks == "false" and (go_checks == "true" or selected):
-              errors.append("QA selector cannot skip checks with Go checks or selected contracts")
-          if mode == "full" and (checks != "true" or go_checks != "true" or selected != contract_jobs):
-              errors.append("Full QA must select every contract")
+              rust_result = needs.get("rust-cli", {}).get("result")
+              allowed = ("success",) if rust_required == "true" else ("success", "skipped")
+              if rust_result not in allowed:
+                  errors.append(f"rust-cli: {rust_result!r}, expected {' or '.join(allowed)}")
 
-          required = {"build-and-test": go_checks == "true"}
-          required.update({job: job in selected for job in contract_jobs})
-          for job, selected_job in required.items():
-              result = needs.get(job, {}).get("result")
-              allowed = ("success",) if selected_job else ("success", "skipped")
-              if result not in allowed:
-                  errors.append(f"{job}: {result!r}, expected {' or '.join(allowed)}")
           if errors:
               print("\n".join(errors), file=sys.stderr)
               sys.exit(1)
