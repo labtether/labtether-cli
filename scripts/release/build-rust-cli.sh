@@ -43,8 +43,12 @@ native_path() {
 }
 
 cd "${rust_dir}"
-rustup update stable --no-self-update
-rustup target add --toolchain stable "${target}"
+export RUSTUP_TOOLCHAIN=stable
+# Equivalent to `rustup update stable --no-self-update` plus `target add`,
+# while passing `--profile minimal` (which `rustup update` rejects) so the
+# release runners skip clippy and rustfmt from rust-toolchain.toml without
+# changing the global rustup profile.
+rustup toolchain install stable --profile minimal --no-self-update --target "${target}"
 rustc --version
 cargo --version
 
@@ -68,11 +72,12 @@ fi
 export LABTETHER_CLI_VERSION="${version}"
 export CARGO_INCREMENTAL=0
 
-cargo build --locked --release --target "${target}" -p labtether-cli-rs
+cargo +stable build --locked --release --target "${target}" -p labtether-cli-rs
 
 suffix=""
 [[ "${target}" == *-windows-* ]] && suffix=".exe"
-built="${rust_dir}/target/${target}/release/labtether-cli-rs${suffix}"
+target_dir="${CARGO_TARGET_DIR:-${rust_dir}/target}"
+built="${target_dir%/}/${target}/release/labtether-cli-rs${suffix}"
 mkdir -p "${out_dir}"
 binary="${out_dir}/${asset}"
 cp "${built}" "${binary}"

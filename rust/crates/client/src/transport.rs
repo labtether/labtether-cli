@@ -1,5 +1,6 @@
 //! The ureq agent for one request and plain error texts for its failures.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ureq::tls::{RootCerts, TlsConfig};
@@ -14,16 +15,24 @@ use crate::proxy::ProxyEnv;
 /// the CLI for the whole 5 minute request limit.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
+}
+
 /// An agent that follows no redirect (the client checks each one against
 /// the Hub's origin), returns 4xx and 5xx answers as answers, trusts
 /// `roots`, uses the proxy Go would use for `url`, and gives up after
 /// `timeout`. Connecting, proxy setup and the TLS handshake together get
-/// at most `CONNECT_TIMEOUT`.
+/// at most `connect_timeout`.
 pub fn agent(
     roots: &RootCerts,
     proxies: &ProxyEnv,
     url: &Url,
     timeout: Duration,
+    connect_timeout: Duration,
 ) -> Result<Agent, String> {
     let host = url.host_str().unwrap_or_default();
     let port = url.port_or_known_default().unwrap_or(443);
@@ -37,9 +46,14 @@ pub fn agent(
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(timeout))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(connect_timeout))
         .proxy(proxy)
-        .tls_config(TlsConfig::builder().root_certs(roots.clone()).build())
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(roots.clone())
+                .unversioned_rustls_crypto_provider(provider())
+                .build(),
+        )
         .build();
     Ok(config.into())
 }

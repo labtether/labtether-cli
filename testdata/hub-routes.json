@@ -1,6 +1,6 @@
 {
   "_comment": [
-    "Shared by cmd/hub_compat_test.go, cmd/renamed_commands_test.go and rust/cli/tests/shared_routes.rs.",
+    "Shared by cmd/hub_compat_test.go, cmd/renamed_commands_test.go and rust/cli/tests/integration/shared_routes.rs.",
     "routes: every runnable command with the method and path of its last Hub request and the data the stand-in Hub answers with.",
     "local: runnable commands that make no Hub request.",
     "list_envelopes: Hub list payloads the table commands must accept, including null lists.",

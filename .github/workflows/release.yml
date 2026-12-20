@@ -12,22 +12,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Reject malformed tags before any binary is built or attested.
-  check-tag:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require a vMAJOR.MINOR.PATCH tag
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "release tag ${TAG} must look like v1.2.3" >&2
-            exit 1
-          fi
-
   build:
-    needs: check-tag
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -35,64 +20,110 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - { goos: linux, goarch: amd64, ext: "", archive: tar.gz }
-          - { goos: linux, goarch: arm64, ext: "", archive: tar.gz }
-          - { goos: darwin, goarch: amd64, ext: "", archive: tar.gz }
-          - { goos: darwin, goarch: arm64, ext: "", archive: tar.gz }
-          - { goos: windows, goarch: amd64, ext: ".exe", archive: zip }
-          - { goos: windows, goarch: arm64, ext: ".exe", archive: zip }
     env:
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
       VERSION: ${{ github.ref_name }}
-      BINARY: labtether-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
-      ARCHIVE: labtether-cli-${{ matrix.goos }}-${{ matrix.goarch }}-${{ github.ref_name }}.${{ matrix.archive }}
     steps:
+      # Reject malformed tags before any binary is built or attested.
+      - name: Require a vMAJOR.MINOR.PATCH tag
+        run: |
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "release tag ${VERSION} must look like v1.2.3" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27.3"
+          go-version-file: go.mod
+          cache: true
 
-      - name: Build CLI binary
+      - name: Build and package all 6 CLI targets
+        id: build
         run: |
+          set -euo pipefail
           mkdir -p out
-          CGO_ENABLED=0 go build -trimpath \
-            -ldflags="-s -w -X github.com/labtether/labtether-cli/cmd.version=${VERSION}" \
-            -o "out/${BINARY}" \
-            .
-
-      - name: Package binary with license and readme
-        run: |
-          cp LICENSE README.md out/
-          cd out
-          if [[ "${ARCHIVE}" == *.zip ]]; then
-            zip -q -X "${ARCHIVE}" "${BINARY}" LICENSE README.md
-          else
-            tar -czf "${ARCHIVE}" "${BINARY}" LICENSE README.md
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "${work}"' EXIT
+          specs=(
+            "linux:amd64::tar.gz"
+            "linux:arm64::tar.gz"
+            "darwin:amd64::tar.gz"
+            "darwin:arm64::tar.gz"
+            "windows:amd64:.exe:zip"
+            "windows:arm64:.exe:zip"
+          )
+          pids=()
+          for spec in "${specs[@]}"; do
+            (
+              IFS=: read -r goos goarch ext archive_ext <<< "${spec}"
+              binary="labtether-cli-${goos}-${goarch}${ext}"
+              archive="labtether-cli-${goos}-${goarch}-${VERSION}.${archive_ext}"
+              dir="${work}/${goos}-${goarch}"
+              mkdir -p "${dir}"
+              echo "Building ${goos}/${goarch}"
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                -ldflags="-s -w -X github.com/labtether/labtether-cli/cmd.version=${VERSION}" \
+                -o "${dir}/${binary}" \
+                .
+              cp LICENSE README.md "${dir}/"
+              (
+                cd "${dir}"
+                if [[ "${archive_ext}" == "zip" ]]; then
+                  zip -q -X "${archive}" "${binary}" LICENSE README.md
+                else
+                  tar -czf "${archive}" "${binary}" LICENSE README.md
+                fi
+              )
+              mv "${dir}/${binary}" "${dir}/${archive}" out/
+            ) &
+            pids+=($!)
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "${pid}"; then
+              failed=1
+            fi
+          done
+          if [[ "${failed}" -ne 0 ]]; then
+            exit 1
           fi
-          rm LICENSE README.md
+          subjects=()
+          for spec in "${specs[@]}"; do
+            IFS=: read -r goos goarch ext archive_ext <<< "${spec}"
+            subjects+=("out/labtether-cli-${goos}-${goarch}${ext}" "out/labtether-cli-${goos}-${goarch}-${VERSION}.${archive_ext}")
+          done
+          {
+            echo "subjects<<EOF"
+            printf '%s\n' "${subjects[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
 
-      - name: Attest binary and archive provenance
+      - name: Verify built CLI version
+        run: |
+          set -euo pipefail
+          chmod +x out/labtether-cli-linux-amd64
+          reported="$(./out/labtether-cli-linux-amd64 --version)"
+          if [[ "${reported}" != "labtether-cli version ${VERSION}" ]]; then
+            echo "built CLI reports '${reported}', expected version ${VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Attest binaries and archives provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: |
-            out/${{ env.BINARY }}
-            out/${{ env.ARCHIVE }}
+          subject-path: ${{ steps.build.outputs.subjects }}
 
       - name: Keep assets for the publish job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cli-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: cli-all
           path: out/
           if-no-files-found: error
-          retention-days: 7
+          compression-level: 0
+          retention-days: 1
 
   publish:
     needs: build
@@ -115,9 +146,8 @@ jobs:
       - name: Collect every platform build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: cli-*
+          name: cli-all
           path: dist
-          merge-multiple: true
 
       - name: Check assets and write SHA256SUMS
         working-directory: dist
@@ -137,12 +167,6 @@ jobs:
           if [[ "${actual}" -ne "${#expected[@]}" ]]; then
             echo "expected ${#expected[@]} assets, found ${actual}" >&2
             ls -la >&2
-            exit 1
-          fi
-          chmod +x labtether-cli-linux-amd64
-          reported="$(./labtether-cli-linux-amd64 --version)"
-          if [[ "${reported}" != "labtether-cli version ${TAG}" ]]; then
-            echo "built CLI reports '${reported}', expected version ${TAG}" >&2
             exit 1
           fi
           printf '%s\n' "${expected[@]}" | LC_ALL=C sort | xargs sha256sum > SHA256SUMS

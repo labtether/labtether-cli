@@ -83,8 +83,14 @@ impl Client {
             if left.is_zero() {
                 return Err(failed("timed out".into()));
             }
-            let agent =
-                transport::agent(&self.roots, &self.proxy, &current, left).map_err(failed)?;
+            let agent = transport::agent(
+                &self.roots,
+                &self.proxy,
+                &current,
+                left,
+                self.connect_timeout,
+            )
+            .map_err(failed)?;
             let mut builder = ureq::http::Request::builder()
                 .method(hop.method.as_str())
                 .uri(current.as_str())

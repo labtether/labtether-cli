@@ -10,6 +10,7 @@ publish.workspace = true
 [[bin]]
 name = "labtether-cli-rs"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 labtether-cli-client.workspace = true
@@ -19,9 +20,6 @@ jiff.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-rcgen.workspace = true
 
 [lints]
 workspace = true

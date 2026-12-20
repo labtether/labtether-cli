@@ -2,9 +2,7 @@
 //! Go CLI's tests read too. Every runnable command of the Rust tree must be
 //! in it, and every command must send the listed request.
 
-mod common;
-
-use common::{hub, run_against, temp_home};
+use crate::common::{hub, run_against, temp_home};
 use labtether_cli_rs::cobra::{CmdPath, Command, find::find};
 use labtether_cli_rs::commands::{Run, root};
 use serde_json::Value;

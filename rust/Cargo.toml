@@ -13,9 +13,10 @@ publish = false
 labtether-cli-client = { path = "crates/client" }
 labtether-cli-platform = { path = "crates/platform" }
 
-# Blocking HTTP client, rustls with the ring provider (ureq's default; no
-# aws-lc build). No gzip: the Go CLI's gzip is transparent and not needed.
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "socks-proxy"] }
+# Blocking HTTP client, rustls with the ring provider passed explicitly in
+# transport.rs (no webpki-roots or aws-lc build). No gzip: the Go CLI's gzip
+# is transparent and not needed.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "socks-proxy"] }
 # Hub URL parsing and redirect resolution.
 url = "2.5.8"
 # JSON. arbitrary_precision keeps each number's text, which table cells

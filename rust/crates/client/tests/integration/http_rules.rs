@@ -1,11 +1,9 @@
 //! The client's transport rules against a stand-in Hub: redirects, size
 //! limit, timeout, connection errors and proxy choice.
 
-mod common;
-
 use std::time::Duration;
 
-use common::{ok_json, redirect, serve};
+use crate::common::{ok_json, redirect, serve};
 use labtether_cli_client::{Client, ClientError, MAX_RESPONSE_BYTES, ProxyEnv, Secret};
 
 fn client(port: u16) -> Client {
@@ -104,15 +102,17 @@ fn responses_over_16_mib_are_refused() {
 fn a_silent_hub_times_out() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::spawn(move || {
         let conn = listener.accept();
-        std::thread::sleep(Duration::from_secs(2));
+        let _ = done_rx.recv();
         drop(conn);
     });
     let mut c = client(port);
     c.timeout = Duration::from_millis(300);
     let started = std::time::Instant::now();
     let err = c.get("/api/v2/whoami").unwrap_err();
+    drop(done_tx);
     assert!(
         started.elapsed() < Duration::from_millis(1500),
         "took {:?}",
