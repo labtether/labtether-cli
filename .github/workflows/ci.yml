@@ -28,6 +28,9 @@ jobs:
     timeout-minutes: 15
     container:
       image: ghcr.io/labtether/ci-toolchain@sha256:f8951ec8d989612e7ee417402b0ea21c1c2f9e511182fb71d8ee843b1f5e4339
+    defaults:
+      run:
+        shell: bash
     env:
       GOPATH: /go
       GOMODCACHE: /go/pkg/mod
