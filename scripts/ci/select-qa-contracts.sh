@@ -108,6 +108,10 @@ while IFS=$'\t' read -r contract_id path_glob reason extra; do
   while IFS= read -r changed_file; do
     [[ -z "${changed_file}" ]] && continue
     is_prose_file "${changed_file}" && continue
+    # cross-platform-build runs `go build`, which does not compile *_test.go files.
+    if [[ "${contract_id}" == "cross-platform-build" && "${changed_file}" == *_test.go ]]; then
+      continue
+    fi
     # shellcheck disable=SC2053 # The manifest value is intentionally a glob.
     if [[ "${changed_file}" == ${path_glob} ]]; then
       printf '%s\t%s\t%s\n' "${contract_id}" "${reason}" "${changed_file}" >> "${selected_tmp}"

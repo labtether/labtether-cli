@@ -12,22 +12,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Reject malformed tags before any binary is built or attested.
-  check-tag:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require a vMAJOR.MINOR.PATCH tag
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "release tag ${TAG} must look like v1.2.3" >&2
-            exit 1
-          fi
-
   build:
-    needs: check-tag
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -38,6 +23,14 @@ jobs:
     env:
       VERSION: ${{ github.ref_name }}
     steps:
+      # Reject malformed tags before any binary is built or attested.
+      - name: Require a vMAJOR.MINOR.PATCH tag
+        run: |
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "release tag ${VERSION} must look like v1.2.3" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -52,40 +45,71 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          subjects=()
-          for spec in \
-            "linux:amd64::tar.gz" \
-            "linux:arm64::tar.gz" \
-            "darwin:amd64::tar.gz" \
-            "darwin:arm64::tar.gz" \
-            "windows:amd64:.exe:zip" \
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "${work}"' EXIT
+          specs=(
+            "linux:amd64::tar.gz"
+            "linux:arm64::tar.gz"
+            "darwin:amd64::tar.gz"
+            "darwin:arm64::tar.gz"
+            "windows:amd64:.exe:zip"
             "windows:arm64:.exe:zip"
-          do
-            IFS=: read -r goos goarch ext archive_ext <<< "${spec}"
-            binary="labtether-cli-${goos}-${goarch}${ext}"
-            archive="labtether-cli-${goos}-${goarch}-${VERSION}.${archive_ext}"
-            echo "Building ${goos}/${goarch}"
-            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
-              -ldflags="-s -w -X github.com/labtether/labtether-cli/cmd.version=${VERSION}" \
-              -o "out/${binary}" \
-              .
-            cp LICENSE README.md out/
+          )
+          pids=()
+          for spec in "${specs[@]}"; do
             (
-              cd out
-              if [[ "${archive_ext}" == "zip" ]]; then
-                zip -q -X "${archive}" "${binary}" LICENSE README.md
-              else
-                tar -czf "${archive}" "${binary}" LICENSE README.md
-              fi
-              rm LICENSE README.md
-            )
-            subjects+=("out/${binary}" "out/${archive}")
+              IFS=: read -r goos goarch ext archive_ext <<< "${spec}"
+              binary="labtether-cli-${goos}-${goarch}${ext}"
+              archive="labtether-cli-${goos}-${goarch}-${VERSION}.${archive_ext}"
+              dir="${work}/${goos}-${goarch}"
+              mkdir -p "${dir}"
+              echo "Building ${goos}/${goarch}"
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                -ldflags="-s -w -X github.com/labtether/labtether-cli/cmd.version=${VERSION}" \
+                -o "${dir}/${binary}" \
+                .
+              cp LICENSE README.md "${dir}/"
+              (
+                cd "${dir}"
+                if [[ "${archive_ext}" == "zip" ]]; then
+                  zip -q -X "${archive}" "${binary}" LICENSE README.md
+                else
+                  tar -czf "${archive}" "${binary}" LICENSE README.md
+                fi
+              )
+              mv "${dir}/${binary}" "${dir}/${archive}" out/
+            ) &
+            pids+=($!)
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "${pid}"; then
+              failed=1
+            fi
+          done
+          if [[ "${failed}" -ne 0 ]]; then
+            exit 1
+          fi
+          subjects=()
+          for spec in "${specs[@]}"; do
+            IFS=: read -r goos goarch ext archive_ext <<< "${spec}"
+            subjects+=("out/labtether-cli-${goos}-${goarch}${ext}" "out/labtether-cli-${goos}-${goarch}-${VERSION}.${archive_ext}")
           done
           {
             echo "subjects<<EOF"
             printf '%s\n' "${subjects[@]}"
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
+
+      - name: Verify built CLI version
+        run: |
+          set -euo pipefail
+          chmod +x out/labtether-cli-linux-amd64
+          reported="$(./out/labtether-cli-linux-amd64 --version)"
+          if [[ "${reported}" != "labtether-cli version ${VERSION}" ]]; then
+            echo "built CLI reports '${reported}', expected version ${VERSION}" >&2
+            exit 1
+          fi
 
       - name: Attest binaries and archives provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -143,12 +167,6 @@ jobs:
           if [[ "${actual}" -ne "${#expected[@]}" ]]; then
             echo "expected ${#expected[@]} assets, found ${actual}" >&2
             ls -la >&2
-            exit 1
-          fi
-          chmod +x labtether-cli-linux-amd64
-          reported="$(./labtether-cli-linux-amd64 --version)"
-          if [[ "${reported}" != "labtether-cli version ${TAG}" ]]; then
-            echo "built CLI reports '${reported}', expected version ${TAG}" >&2
             exit 1
           fi
           printf '%s\n' "${expected[@]}" | LC_ALL=C sort | xargs sha256sum > SHA256SUMS

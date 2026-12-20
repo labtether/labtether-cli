@@ -1,5 +1,6 @@
 //! The ureq agent for one request and plain error texts for its failures.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ureq::tls::{RootCerts, TlsConfig};
@@ -13,6 +14,13 @@ use crate::proxy::ProxyEnv;
 /// that limit; without it a Hub port that accepts and never answers held
 /// the CLI for the whole 5 minute request limit.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
+}
 
 /// An agent that follows no redirect (the client checks each one against
 /// the Hub's origin), returns 4xx and 5xx answers as answers, trusts
@@ -40,7 +48,12 @@ pub fn agent(
         .timeout_global(Some(timeout))
         .timeout_connect(Some(connect_timeout))
         .proxy(proxy)
-        .tls_config(TlsConfig::builder().root_certs(roots.clone()).build())
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(roots.clone())
+                .unversioned_rustls_crypto_provider(provider())
+                .build(),
+        )
         .build();
     Ok(config.into())
 }

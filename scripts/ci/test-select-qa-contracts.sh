@@ -37,6 +37,31 @@ grep -Fq "QA contract cross-platform-build:" <<< "${output}"
 assert_output checks_required true "${tmp_dir}/github_output"
 assert_output go_checks_required true "${tmp_dir}/github_output"
 
+printf '%s\n' "cmd/root_test.go" > "${tmp_dir}/files"
+output="$(run_select --files-from "${tmp_dir}/files")"
+if grep -Fq "QA contract cross-platform-build:" <<< "${output}"; then
+  echo "a *_test.go-only change selected cross-platform-build" >&2
+  exit 1
+fi
+assert_output checks_required true "${tmp_dir}/github_output"
+assert_output go_checks_required true "${tmp_dir}/github_output"
+
+printf '%s\n' "internal/client/client_test.go" > "${tmp_dir}/files"
+output="$(run_select --files-from "${tmp_dir}/files")"
+grep -Fq "QA contract tls-permission-behavior:" <<< "${output}"
+if grep -Fq "QA contract cross-platform-build:" <<< "${output}"; then
+  echo "a *_test.go-only client change selected cross-platform-build" >&2
+  exit 1
+fi
+assert_output checks_required true "${tmp_dir}/github_output"
+assert_output go_checks_required true "${tmp_dir}/github_output"
+
+printf '%s\n' "cmd/root_test.go" "cmd/root.go" > "${tmp_dir}/files"
+output="$(run_select --files-from "${tmp_dir}/files")"
+grep -Fq "QA contract cross-platform-build:" <<< "${output}"
+assert_output checks_required true "${tmp_dir}/github_output"
+assert_output go_checks_required true "${tmp_dir}/github_output"
+
 printf '%s\n' "rust/cli/src/app.rs" > "${tmp_dir}/files"
 output="$(run_select --files-from "${tmp_dir}/files")"
 grep -Fq "QA contract rust-cli:" <<< "${output}"

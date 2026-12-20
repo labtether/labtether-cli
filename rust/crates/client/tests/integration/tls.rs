@@ -2,7 +2,7 @@
 //! signed by an unknown CA is refused with Go's message, and a plain HTTP
 //! answer to TLS is named.
 
-mod common;
+use crate::common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

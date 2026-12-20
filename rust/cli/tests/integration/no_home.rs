@@ -3,7 +3,7 @@
 //! shared temporary folder, and a run with LABTETHER_HOST and
 //! LABTETHER_API_KEY must still work.
 
-mod common;
+use crate::common;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

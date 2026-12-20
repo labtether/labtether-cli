@@ -28,13 +28,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # One native runner per target. ring (the TLS crypto) compiles C for its
-  # target, so macOS and Windows builds need their own SDKs; native runners
-  # also let each binary run on its own OS before it is attested. The Intel
-  # macOS build is made on the arm64 macOS runner (same SDK) and runs there
-  # under Rosetta 2, as Intel macOS runners are being retired.
+  # One native runner per OS/arch, except both macOS binaries share one arm64
+  # runner (same SDK) so Rosetta 2 smoke-tests the Intel build without booting
+  # a second macOS VM. ring (the TLS crypto) compiles C for its target, so
+  # macOS and Windows builds still need their own SDKs.
   build:
-    name: Build ${{ matrix.asset }}
+    name: Build ${{ matrix.label || matrix.asset }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -47,15 +46,16 @@ jobs:
         include:
           - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, asset: labtether-cli-rs-linux-amd64 }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: labtether-cli-rs-linux-arm64 }
-          - { runner: macos-26, target: x86_64-apple-darwin, asset: labtether-cli-rs-darwin-amd64, smoke-prefix: "arch -x86_64" }
-          - { runner: macos-26, target: aarch64-apple-darwin, asset: labtether-cli-rs-darwin-arm64 }
+          - { runner: macos-26, label: labtether-cli-rs-darwin, target: aarch64-apple-darwin, asset: labtether-cli-rs-darwin-arm64, extra-target: x86_64-apple-darwin, extra-asset: labtether-cli-rs-darwin-amd64, extra-smoke-prefix: "arch -x86_64" }
           - { runner: windows-2025-vs2026, target: x86_64-pc-windows-msvc, asset: labtether-cli-rs-windows-amd64.exe }
           - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, asset: labtether-cli-rs-windows-arm64.exe }
     env:
       TARGET: ${{ matrix.target }}
       ASSET: ${{ matrix.asset }}
+      EXTRA_TARGET: ${{ matrix.extra-target }}
+      EXTRA_ASSET: ${{ matrix.extra-asset }}
+      EXTRA_SMOKE_PREFIX: ${{ matrix.extra-smoke-prefix }}
       VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || 'dev' }}
-      SMOKE_PREFIX: ${{ matrix.smoke-prefix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,32 +69,54 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools
 
-      - name: Install Rosetta 2 for the Intel smoke run
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
-
       # No build cache: each attested binary comes from a clean build.
       - name: Build and run ${{ matrix.asset }}
         shell: bash
         run: scripts/release/build-rust-cli.sh "${TARGET}" "${ASSET}" "${VERSION}" "${RUNNER_TEMP}/out"
 
-      - name: Attest the binary
+      - name: Attest ${{ matrix.asset }}
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/out/${{ matrix.asset }}
 
-      - name: Keep the attestation bundle with the binary
+      - name: Keep the attestation bundle with ${{ matrix.asset }}
         shell: bash
         env:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: cp "${BUNDLE}" "${RUNNER_TEMP}/out/${ASSET}.sigstore.json"
 
+      - name: Install Rosetta 2 for the Intel smoke run
+        if: matrix.extra-target == 'x86_64-apple-darwin'
+        run: /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
+
+      - name: Build and run ${{ matrix.extra-asset }}
+        if: matrix.extra-target != ''
+        shell: bash
+        env:
+          SMOKE_PREFIX: ${{ matrix.extra-smoke-prefix }}
+        run: scripts/release/build-rust-cli.sh "${EXTRA_TARGET}" "${EXTRA_ASSET}" "${VERSION}" "${RUNNER_TEMP}/out"
+
+      - name: Attest ${{ matrix.extra-asset }}
+        id: attest-extra
+        if: matrix.extra-target != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/out/${{ matrix.extra-asset }}
+
+      - name: Keep the attestation bundle with ${{ matrix.extra-asset }}
+        if: matrix.extra-target != ''
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.attest-extra.outputs.bundle-path }}
+        run: cp "${BUNDLE}" "${RUNNER_TEMP}/out/${EXTRA_ASSET}.sigstore.json"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-cli-${{ matrix.asset }}
+          name: rust-cli-${{ matrix.label || matrix.asset }}
           path: ${{ runner.temp }}/out/
           if-no-files-found: error
+          compression-level: 0
           retention-days: 5
 
   # SHA256SUMS in the Go release's format: sha256sum output for every
@@ -138,4 +160,5 @@ jobs:
           name: rust-cli-SHA256SUMS
           path: dist/SHA256SUMS
           if-no-files-found: error
+          compression-level: 0
           retention-days: 5

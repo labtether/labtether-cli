@@ -1,11 +1,9 @@
 //! The client's transport rules against a stand-in Hub: redirects, size
 //! limit, timeout, connection errors and proxy choice.
 
-mod common;
-
 use std::time::Duration;
 
-use common::{ok_json, redirect, serve};
+use crate::common::{ok_json, redirect, serve};
 use labtether_cli_client::{Client, ClientError, MAX_RESPONSE_BYTES, ProxyEnv, Secret};
 
 fn client(port: u16) -> Client {

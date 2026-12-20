@@ -122,7 +122,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - id: setup-go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: true
@@ -140,12 +141,19 @@ jobs:
       # paths at this checkout path, far under the 16,383 at which gosec
       # v2.30.0 splits a package and cannot type-check it, so the tagged release
       # is pinned rather than the commit the Hub uses.
+      - name: Cache gosec v2.30.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gosec-bin
+          key: gosec-v2.30.0-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-go.outputs.go-version }}
       - name: Go security scan
         env:
           GOTOOLCHAIN: local
           GOBIN: ${{ runner.temp }}/gosec-bin
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          if [[ ! -x "${GOBIN}/gosec" ]]; then
+            go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          fi
           export PATH="${GOBIN}:${PATH}"
           bash ./scripts/ci/test-gosec-gate.sh
           bash ./scripts/check-gosec.sh
@@ -184,6 +192,7 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           set -euo pipefail
+          pids=()
           for target in \
             linux/amd64 \
             linux/arm64 \
@@ -192,12 +201,22 @@ jobs:
             windows/amd64 \
             windows/arm64
           do
-            goos="${target%/*}"
-            goarch="${target#*/}"
-            echo "Building ${goos}/${goarch}"
-            GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
-              -o "${RUNNER_TEMP}/labtether-cli-${goos}-${goarch}" .
+            (
+              goos="${target%/*}"
+              goarch="${target#*/}"
+              echo "Building ${goos}/${goarch}"
+              GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                -o "${RUNNER_TEMP}/labtether-cli-${goos}-${goarch}" .
+            ) &
+            pids+=($!)
           done
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "${pid}"; then
+              failed=1
+            fi
+          done
+          exit "${failed}"
 
   tls-permission-behavior:
     needs: qa-contracts
@@ -221,7 +240,7 @@ jobs:
     name: Rust CLI
     needs: qa-contracts
     if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',rust-cli,')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     defaults:
       run:
@@ -230,8 +249,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Update stable Rust
-        run: rustup update stable --no-self-update
+      - name: Update stable Rust if behind the channel
+        run: |
+          set -euo pipefail
+          local_ver="$(rustc +stable --version 2>/dev/null || true)"
+          remote_ver="$(python3 - <<'PY'
+          import re
+          import urllib.request
+
+          try:
+              with urllib.request.urlopen("https://static.rust-lang.org/dist/channel-rust-stable.toml", timeout=15) as resp:
+                  text = resp.read().decode("utf-8", errors="replace")
+          except Exception:
+              raise SystemExit(0)
+          in_rust = False
+          for line in text.splitlines():
+              if line.startswith("["):
+                  in_rust = line.strip() == "[pkg.rust]"
+              elif in_rust and line.startswith("version"):
+                  m = re.search(r'"([^"]+)"', line)
+                  if m:
+                      print(f"rustc {m.group(1)}")
+                      break
+          PY
+          )"
+          if [[ -z "${local_ver}" || -z "${remote_ver}" || "${local_ver}" != "${remote_ver}" ]]; then
+            echo "Updating stable Rust (local: '${local_ver:-missing}', channel: '${remote_ver:-unknown}')"
+            rustup update stable --no-self-update
+          else
+            echo "Stable Rust already current: ${local_ver}"
+          fi
       - name: Record Rust version
         id: rust-version
         run: |
@@ -240,29 +287,68 @@ jobs:
           cargo --version
           key="$(printf '%s' "${ver}" | tr -cs 'A-Za-z0-9._-' '-')"
           echo "rustc=${key%-}" >> "${GITHUB_OUTPUT}"
-      - name: Cache Cargo registry and git dependencies
+      - name: Cache mold and cargo-nextest
+        id: tools-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rust-ci-tools
+          key: rust-ci-tools-${{ runner.os }}-${{ runner.arch }}-mold-3.0.0-nextest-0.9.154
+      - name: Install checksum-verified mold and cargo-nextest
+        env:
+          TOOLS_DIR: ${{ runner.temp }}/rust-ci-tools
+        run: |
+          set -euo pipefail
+          if [[ ! -x "${TOOLS_DIR}/mold/bin/mold" || ! -x "${TOOLS_DIR}/bin/cargo-nextest" ]]; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "${tmp}"' EXIT
+            mkdir -p "${TOOLS_DIR}/mold" "${TOOLS_DIR}/bin"
+            mold_url="https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-aarch64-linux.tar.gz"
+            mold_sha="52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577"
+            nextest_url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-aarch64-unknown-linux-gnu.tar.gz"
+            nextest_sha="991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80"
+            curl -fsSL "${mold_url}" -o "${tmp}/mold.tar.gz"
+            echo "${mold_sha}  ${tmp}/mold.tar.gz" | sha256sum -c -
+            tar -xzf "${tmp}/mold.tar.gz" --strip-components=1 -C "${TOOLS_DIR}/mold"
+            test -x "${TOOLS_DIR}/mold/bin/mold"
+            test -x "${TOOLS_DIR}/mold/bin/ld.mold" || ln -s mold "${TOOLS_DIR}/mold/bin/ld.mold"
+            curl -fsSL "${nextest_url}" -o "${tmp}/nextest.tar.gz"
+            echo "${nextest_sha}  ${tmp}/nextest.tar.gz" | sha256sum -c -
+            tar -xzf "${tmp}/nextest.tar.gz" -C "${TOOLS_DIR}/bin"
+            test -x "${TOOLS_DIR}/bin/cargo-nextest"
+          fi
+          echo "${TOOLS_DIR}/mold/bin" >> "${GITHUB_PATH}"
+          echo "${TOOLS_DIR}/bin" >> "${GITHUB_PATH}"
+          "${TOOLS_DIR}/mold/bin/mold" --version
+          "${TOOLS_DIR}/bin/cargo-nextest" --version
+      - name: Restore Cargo registry and git dependencies
+        id: cargo-deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: cargo-deps-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            cargo-deps-${{ runner.os }}-
-      - name: Cache Cargo build output
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            cargo-deps-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Cargo build output
+        id: cargo-target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: rust/target/
-          key: cargo-target-${{ runner.os }}-${{ steps.rust-version.outputs.rustc }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: cargo-target-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-version.outputs.rustc }}-mold-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            cargo-target-${{ runner.os }}-${{ steps.rust-version.outputs.rustc }}-
+            cargo-target-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-version.outputs.rustc }}-mold-
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
+        run: cargo nextest run --locked
       # Linux only: the one Windows-only file (the config file ACL) is
       # compiled and linted here for Windows; it has no C dependencies, so no
       # Windows runner is needed. Its behaviour is checked on the Windows lab VM.
@@ -270,6 +356,22 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-gnu
           cargo clippy --locked -p labtether-cli-platform --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      # Save Cargo caches only from main or manual runs so pull requests do not churn them.
+      - name: Save Cargo registry and git dependencies
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cargo-deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Save Cargo build output
+        if: (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cargo-target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target/
+          key: cargo-target-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-version.outputs.rustc }}-mold-${{ hashFiles('rust/Cargo.lock') }}
 
   ci-result:
     name: CI result
